@@ -123,6 +123,8 @@ allocproc(void)
 
 found:
   p->pid = allocpid();
+  p->tid = 0;       // myself
+  p->nthread = 0;   // myself
   p->state = USED;
 
   // Allocate a trapframe page.
@@ -136,6 +138,42 @@ found:
   p->pagetable = proc_pagetable(p);
   if(p->pagetable == 0){
     freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+
+  // Set up new context to start executing at forkret,
+  // which returns to user space.
+  memset(&p->context, 0, sizeof(p->context));
+  p->context.ra = (uint64)forkret;
+  p->context.sp = p->kstack + PGSIZE;
+
+  return p;
+}
+
+// Lab3: For clone()
+static struct proc*
+allocproc_thread(void)
+{
+  struct proc *p;
+
+  for(p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if(p->state == UNUSED) {
+      goto found;
+    } else {
+      release(&p->lock);
+    }
+  }
+  return 0;
+
+found:
+  p->pid = allocpid();  // threads also have their own pid with a tid.
+  p->state = USED;
+
+  // Allocate a trapframe page. And no page table for the thread.
+  if((p->trapframe = (struct trapframe *)kalloc()) == 0){
+    freeproc_thread(p);
     release(&p->lock);
     return 0;
   }
@@ -163,6 +201,37 @@ freeproc(struct proc *p)
   p->pagetable = 0;
   p->sz = 0;
   p->pid = 0;
+  p->tid = 0;
+  p->nthread = 0;
+  p->parent = 0;
+  p->name[0] = 0;
+  p->chan = 0;
+  p->killed = 0;
+  p->xstate = 0;
+  p->state = UNUSED;
+}
+
+// Lab3
+static void
+freeproc_thread(struct proc *p)
+{
+  // Remove the trapframe mapping of the thread between user space and kernel space.
+  if(p->pagetable){
+    uint64 tfva = TRAPFRAME - PGSIZE * p->tid;
+    uvmunmap(p->pagetable, tfva, 1, 0);
+  }
+
+  // Free the thread's trapframe page.
+  if(p->trapframe)
+    kfree((void*)p->trapframe);
+  p->trapframe = 0;
+
+  // Clear the PCB's reference to the shared page table. The page table still exist.
+  p->pagetable = 0;
+  p->sz = 0;
+  p->pid = 0;
+  p->tid = 0;
+  p->nthread = 0;
   p->parent = 0;
   p->name[0] = 0;
   p->chan = 0;
@@ -414,7 +483,11 @@ wait(uint64 addr)
             release(&wait_lock);
             return -1;
           }
-          freeproc(pp);
+          // Lab3: The only change is here for thread in wait().
+          if(pp->tid > 0)
+            freeproc_thread(pp);  // for thread
+          else
+            freeproc(pp);         // for process
           release(&pp->lock);
           release(&wait_lock);
           return pid;
@@ -680,4 +753,70 @@ procdump(void)
     printf("%d %s %s", p->pid, state, p->name);
     printf("\n");
   }
+}
+
+// Lab3: Create a new thread, copying the parent.
+int
+clone(uint64 stack)
+{
+  int pid;
+  struct proc *nt;
+  struct proc *p = myproc();
+  uint64 tfva;
+
+  // Allocate thread.
+  if((nt = allocproc_thread()) == 0){
+    return -1;
+  }
+
+  // Share parent's address space.
+  nt->pagetable = p->pagetable;
+  nt->sz = p->sz;
+
+  // allocate a thread id
+  nt->tid = ++p->nthread;
+
+  // copy saved user registers.
+  *(nt->trapframe) = *(p->trapframe);
+
+  // virtual address for this thread's trapframe.
+  tfva = TRAPFRAME - PGSIZE * nt->tid;
+
+  // map the proper trapframe page for trampoline.S.
+  if(mappages(nt->pagetable, tfva, PGSIZE,
+              (uint64)(nt->trapframe), PTE_R | PTE_W) < 0){
+    return -2;
+  }
+
+  // Cause fork to return 0 in the child.
+  nt->trapframe->a0 = 0;
+
+  // Allocate a stack
+  if (stack <= 0) {
+    return -3;
+  } else {
+    nt->trapframe->sp = stack;
+  }
+
+  // Inherit references to the parent's open files.
+  for(int i = 0; i < NOFILE; i++)
+    if(p->ofile[i])
+      nt->ofile[i] = filedup(p->ofile[i]);
+
+  nt->cwd = idup(p->cwd);
+  safestrcpy(nt->name, p->name, sizeof(p->name));
+
+  pid = nt->pid;
+
+  release(&nt->lock);
+
+  acquire(&wait_lock);
+  nt->parent = p;
+  release(&wait_lock);
+
+  acquire(&nt->lock);
+  nt->state = RUNNABLE;
+  release(&nt->lock);
+
+  return pid;
 }
